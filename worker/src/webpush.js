@@ -32,11 +32,22 @@ export async function vapidKeys(privateJwkJson) {
   return { privateKey, publicKey };
 }
 
+// Reuse a signed token for up to 50 minutes per push service instead of signing a fresh one for
+// every message: push services (Apple's in particular) prefer tokens that don't change constantly.
+const tokenCache = new Map();
 async function vapidAuth(endpoint, keys, subject) {
+  const aud = new URL(endpoint).origin, now = Math.floor(Date.now() / 1000);
+  const hit = tokenCache.get(aud);
+  if (hit && hit.key === keys.publicKey && hit.until > now) return hit.value;
+  const value = await signVapid(aud, keys, subject, now);
+  tokenCache.set(aud, { key: keys.publicKey, value, until: now + 50 * 60 });
+  return value;
+}
+async function signVapid(aud, keys, subject, now) {
   const header = b64u(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
   const claims = b64u(enc.encode(JSON.stringify({
-    aud: new URL(endpoint).origin,
-    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    aud,
+    exp: now + 3600,
     sub: subject,
   })));
   const unsigned = `${header}.${claims}`;
@@ -68,7 +79,8 @@ export async function encryptPayload(payload, p256dh, auth) {
   return concat(salt, rs, new Uint8Array([asPublic.length]), asPublic, ciphertext);
 }
 
-/** Send one notification. Resolves with the push service's HTTP status (201 = accepted, 404/410 = gone). */
+/** Send one notification. Resolves with the push service's HTTP status (201 = accepted, 404/410 = gone)
+ *  and its explanation, if it gave one (Apple sends e.g. {"reason":"BadJwtToken"}). */
 export async function sendPush(subscription, data, keys, subject, { topic, ttl = 86400 } = {}) {
   const body = await encryptPayload(JSON.stringify(data), subscription.keys.p256dh, subscription.keys.auth);
   const headers = {
@@ -80,5 +92,6 @@ export async function sendPush(subscription, data, keys, subject, { topic, ttl =
   };
   if (topic) headers.Topic = topic.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
   const res = await fetch(subscription.endpoint, { method: "POST", headers, body });
-  return res.status;
+  const reason = res.ok ? "" : (await res.text().catch(() => "")).slice(0, 300);
+  return { status: res.status, reason };
 }

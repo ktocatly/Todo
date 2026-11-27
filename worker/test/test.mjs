@@ -161,10 +161,28 @@ await test("a repeating to-do comes back after being checked off", async () => {
   assert.ok(sent.map(s => phone.decrypt(s.init.body)).some(b => b.id === "r1"));
 });
 
+await test("every notification attempt is logged with the push service's answer", async () => {
+  const log = (await (await call("GET", "/api/log")).json()).log;
+  assert.ok(log.length >= 3, "attempts recorded");
+  assert.ok(log.every(r => r.push_host === "web.push.apple.com" && r.status === 201));
+  assert.ok(log.some(r => r.text === "Take out recycling"));
+});
+
+await test("one signed token is reused instead of signing every message", async () => {
+  sent.length = 0;
+  await call("POST", "/api/test"); await call("POST", "/api/test");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].init.headers.Authorization, sent[1].init.headers.Authorization);
+  const claims = JSON.parse(Buffer.from(sent[0].init.headers.Authorization.match(/t=([^,]+)/)[1].split(".")[1], "base64url"));
+  assert.ok(claims.exp - Date.now() / 1000 <= 3600, "token lives at most an hour");
+});
+
 await test("expired devices are forgotten", async () => {
   pushStatus = 410;
   const r = await (await call("POST", "/api/test")).json();
   assert.deepEqual([r.sent, r.failed], [0, 1]);
+  const last = (await (await call("GET", "/api/log")).json()).log[0];
+  assert.equal(last.status, 410, "the refusal is logged");
   pushStatus = 201;
   const r2 = await (await call("POST", "/api/test")).json();
   assert.equal(r2.devices, 0);

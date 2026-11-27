@@ -74,21 +74,39 @@ async function allSubscriptions(env) {
   return results.map(r => JSON.parse(r.data));
 }
 
+/** Keep a short record of every notification attempt and what the push service answered. */
+async function logPush(env, row) {
+  try {
+    await env.DB.prepare("INSERT INTO push_log (at, task_id, text, push_host, status, reason) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(row.at, row.taskId, row.text, row.host, row.status, row.reason).run();
+    await env.DB.prepare("DELETE FROM push_log WHERE at < ?").bind(row.at - 30 * 864e5).run();
+  } catch {}
+}
+
 async function notifyAll(env, data, topic) {
   const subs = await allSubscriptions(env);
-  if (!subs.length || !env.VAPID_PRIVATE_JWK) return { sent: 0, failed: 0, devices: subs.length };
+  const at = Date.now();
+  if (!subs.length || !env.VAPID_PRIVATE_JWK) {
+    await logPush(env, { at, taskId: data.id, text: data.body, host: "", status: 0, reason: !subs.length ? "no devices registered" : "server has no signing key" });
+    return { sent: 0, failed: 0, devices: subs.length };
+  }
   const keys = await vapidKeys(env.VAPID_PRIVATE_JWK);
   const subject = env.VAPID_SUBJECT || "https://ktocatly.github.io/Todo/";
   let sent = 0, failed = 0;
   await Promise.all(subs.map(async sub => {
+    const host = new URL(sub.endpoint).host;
     try {
-      const status = await sendPush(sub, data, keys, subject, { topic });
+      const { status, reason } = await sendPush(sub, data, keys, subject, { topic });
+      await logPush(env, { at, taskId: data.id, text: data.body, host, status, reason });
       if (status >= 200 && status < 300) sent++;
       else {
         failed++;
         if (status === 404 || status === 410) await env.DB.prepare("DELETE FROM subscriptions WHERE endpoint = ?").bind(sub.endpoint).run();
       }
-    } catch { failed++; }
+    } catch (e) {
+      failed++;
+      await logPush(env, { at, taskId: data.id, text: data.body, host, status: -1, reason: String(e && e.message || e).slice(0, 300) });
+    }
   }));
   return { sent, failed, devices: subs.length };
 }
@@ -160,6 +178,10 @@ export default {
         const sub = await req.json().catch(() => null);
         if (sub && sub.endpoint) await env.DB.prepare("DELETE FROM subscriptions WHERE endpoint = ?").bind(sub.endpoint).run();
         return json({ ok: true });
+      }
+      if (path === "/api/log" && req.method === "GET") {
+        const { results } = await env.DB.prepare("SELECT at, task_id, text, push_host, status, reason FROM push_log ORDER BY at DESC LIMIT 100").all();
+        return json({ log: results });
       }
       if (path === "/api/test" && req.method === "POST") {
         const r = await notifyAll(env, { title: "Karen's List", body: "Notifications are working. Frosty says hi!", id: "test" }, "test");
